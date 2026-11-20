@@ -18,7 +18,7 @@
 
 <h2>Spans ({{ trace.spans|length }})</h2>
 {% for span in trace.spans %}
-<details {% if loop.first or span.is_error %}open{% endif %} style="margin-bottom:10px">
+<details id="span-{{ span.span_id }}" {% if loop.first or span.is_error %}open{% endif %} style="margin-bottom:10px">
   <summary>
     <strong>{{ span.name or '(unnamed)' }}</strong>
     <span class="muted small">· {{ span.kind }} · {{ span.service_name or 'unknown' }}</span>
@@ -35,6 +35,16 @@
           <tr><th>Start</th><td class="mono small">{{ span.start_time_ns|utc_time('%H:%M:%S.%f') }}</td></tr>
           <tr><th>End</th><td class="mono small">{{ span.end_time_ns|utc_time('%H:%M:%S.%f') }}</td></tr>
           <tr><th>Events / Links</th><td class="mono">{{ span.event_count }} / {{ span.link_count }}</td></tr>
+          {% if span.links %}
+          <tr><th>Links to</th><td class="mono small">
+            {% for link in span.links %}
+              <div>{{ link.traceId }} / {{ link.spanId }}
+                <a href="/links/references?trace_id={{ link.traceId }}&span_id={{ link.spanId }}" title="find spans referencing this target">↩</a>
+                <a href="/traces/{{ link.traceId }}#span-{{ link.spanId }}" title="open linked trace if archived">→</a>
+              </div>
+            {% endfor %}
+          </td></tr>
+          {% endif %}
         </tbody>
       </table>
       <h2 style="font-size:13px">Resource</h2>
@@ -51,4 +61,14 @@
   <pre>{{ span.raw|pretty_json }}</pre>
 </details>
 {% endfor %}
+<script>
+// Open and highlight the span addressed by the URL fragment (#span-<id>).
+addEventListener('DOMContentLoaded', () => {
+  const el = document.getElementById(location.hash.slice(1));
+  if (el && el.tagName === 'DETAILS') {
+    el.open = true;
+    el.scrollIntoView({block: 'start'});
+  }
+});
+</script>
 {% endblock %}

@@ -16,14 +16,22 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from .otlp import OtlpParseError, export_response, parse_trace_request
+from .backfill import LinkIndexBackfiller
+from .otlp import (
+    OtlpParseError,
+    export_response,
+    extract_links,
+    is_valid_span_id,
+    is_valid_trace_id,
+    parse_trace_request,
+)
 from .sampler import (
     DEFAULT_CAPACITY,
     DEFAULT_MAX_SPANS,
     DEFAULT_WINDOW_SECONDS,
     TraceSampler,
 )
-from .storage import ArchiveStore
+from .storage import MAX_BACKFILL_BATCH, ArchiveStore
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -103,6 +111,7 @@ def create_app(
     capacity: Optional[int] = None,
     max_spans_per_trace: Optional[int] = None,
     start_sampler_thread: bool = True,
+    start_backfill_thread: bool = True,
     clock: Optional[Callable[[], float]] = None,
 ) -> FastAPI:
     db_path = db_path or os.environ.get("DB_PATH", DEFAULT_DB_PATH)
@@ -120,6 +129,11 @@ def create_app(
         else _env_int("MAX_SPANS_PER_TRACE", DEFAULT_MAX_SPANS),
         clock=clock,
     )
+    backfiller = LinkIndexBackfiller(
+        store,
+        batch_size=_env_int("LINK_BACKFILL_BATCH_SIZE", MAX_BACKFILL_BATCH),
+        interval_seconds=_env_float("LINK_BACKFILL_INTERVAL_SECONDS", 0.2),
+    )
     templates = Jinja2Templates(directory=TEMPLATE_DIR)
     templates.env.filters["pretty_json"] = _pretty_json
     templates.env.filters["duration"] = _format_duration
@@ -129,6 +143,8 @@ def create_app(
     async def lifespan(application: FastAPI):
         if start_sampler_thread:
             sampler.start()
+        if start_backfill_thread:
+            backfiller.start()
         log.info(
             "tail sampler ready db=%s window=%.2fs capacity=%d max_spans=%d",
             db_path,
@@ -139,12 +155,14 @@ def create_app(
         try:
             yield
         finally:
+            backfiller.stop()
             sampler.stop()
             store.close()
 
     app = FastAPI(title="OTLP Tail Sampler", lifespan=lifespan)
     app.state.store = store
     app.state.sampler = sampler
+    app.state.backfiller = backfiller
 
     def render(request: Request, name: str, context: dict, status_code: int = 200):
         return templates.TemplateResponse(
@@ -165,7 +183,14 @@ def create_app(
         return render(
             request,
             "index.html",
-            page_context(request, traces=traces, total=total, limit=50, offset=0),
+            page_context(
+                request,
+                traces=traces,
+                total=total,
+                limit=50,
+                offset=0,
+                link_index=store.link_index_status(),
+            ),
         )
 
     # -- OTLP ingest --------------------------------------------------------
@@ -226,6 +251,7 @@ def create_app(
                 total=total,
                 limit=limit,
                 offset=offset,
+                link_index=store.link_index_status(),
             ),
         )
 
@@ -239,7 +265,46 @@ def create_app(
                 page_context(request, trace_id=trace_id),
                 status_code=404,
             )
+        for span in trace["spans"]:
+            span["links"] = extract_links(span.get("raw"))
         return render(request, "trace.html", page_context(request, trace=trace))
+
+    @app.get("/links/references", response_class=HTMLResponse)
+    async def link_references(
+        request: Request, trace_id: str = "", span_id: str = ""
+    ):
+        trace_id = trace_id.strip().lower()
+        span_id = span_id.strip().lower()
+        context: dict = {"query_trace_id": trace_id, "query_span_id": span_id}
+        if not trace_id or not span_id:
+            context["error"] = (
+                "Enter both the producer traceId (32 hex) and spanId (16 hex)."
+            )
+            return render(
+                request,
+                "links.html",
+                page_context(request, **context),
+                status_code=400,
+            )
+        if not is_valid_trace_id(trace_id) or not is_valid_span_id(span_id):
+            context["error"] = (
+                "Invalid id: traceId must be 32 hex characters and spanId 16, "
+                "neither all zero."
+            )
+            return render(
+                request,
+                "links.html",
+                page_context(request, **context),
+                status_code=400,
+            )
+        index_status = store.link_index_status()
+        if not index_status["done"]:
+            # While the historical scan runs the page only reports progress;
+            # results would be incomplete until every old span is indexed.
+            context["backfill"] = index_status
+            return render(request, "links.html", page_context(request, **context))
+        context["result"] = store.lookup_references(trace_id, span_id)
+        return render(request, "links.html", page_context(request, **context))
 
     @app.post("/pause", response_class=HTMLResponse)
     async def page_pause(request: Request):
@@ -270,6 +335,58 @@ def create_app(
         if trace is None:
             return JSONResponse(status_code=404, content={"error": "not archived"})
         return trace
+
+    @app.get("/api/links/status")
+    async def api_link_index_status() -> dict:
+        return store.link_index_status()
+
+    @app.get("/api/links/references")
+    async def api_link_references(trace_id: str = "", span_id: str = ""):
+        trace_id = trace_id.strip().lower()
+        span_id = span_id.strip().lower()
+        if not is_valid_trace_id(trace_id) or not is_valid_span_id(span_id):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "traceId must be 32 hex and spanId 16 hex, "
+                    "neither all zero"
+                },
+            )
+        index_status = store.link_index_status()
+        if not index_status["done"]:
+            return {"backfilling": True, "status": index_status}
+        result = store.lookup_references(trace_id, span_id)
+        producer = result["producer"]
+        return {
+            "backfilling": False,
+            "traceId": trace_id,
+            "spanId": span_id,
+            "producer": {
+                "archived": producer is not None,
+                **(
+                    {
+                        "serviceName": producer.get("service_name"),
+                        "statusCode": producer.get("status_code"),
+                        "name": producer.get("name"),
+                    }
+                    if producer
+                    else {}
+                ),
+            },
+            "references": [
+                {
+                    "traceId": ref["trace_id"],
+                    "spanId": ref["span_id"],
+                    "serviceName": ref.get("service_name"),
+                    "statusCode": ref.get("status_code"),
+                    "isError": ref.get("is_error", False),
+                    "name": ref.get("name"),
+                    "durationNs": ref.get("duration_ns"),
+                    "archivedAtNs": ref.get("trace_archived_at_ns"),
+                }
+                for ref in result["references"]
+            ],
+        }
 
     @app.post("/api/archive/pause")
     async def api_pause() -> dict:

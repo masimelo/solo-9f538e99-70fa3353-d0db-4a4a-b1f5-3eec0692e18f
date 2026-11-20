@@ -47,6 +47,12 @@
            border-radius: 8px; padding: 7px 14px; cursor: pointer; font: inherit; }
   button:hover { border-color: var(--accent); }
   button.primary { background: #24406e; border-color: #3b5f9e; }
+  input[type=text] { background: var(--panel-2); color: var(--fg);
+                     border: 1px solid var(--line); border-radius: 8px;
+                     padding: 7px 10px; font: inherit; }
+  input[type=text]:focus { outline: none; border-color: var(--accent); }
+  details:target { outline: 1px solid var(--accent); outline-offset: 4px;
+                   border-radius: 8px; }
   form.inline { display: inline; }
   pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
         padding: 10px 12px; overflow: auto; max-height: 340px; margin: 0; font-size: 12px; }

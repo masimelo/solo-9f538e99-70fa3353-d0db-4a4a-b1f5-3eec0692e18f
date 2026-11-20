@@ -15,6 +15,20 @@ from .models import SpanRecord
 _HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
 
+
+def is_valid_trace_id(value: Any) -> bool:
+    """A usable trace id is 32 hex chars and not all zero."""
+
+    text = _as_text(value).strip().lower()
+    return bool(_HEX32.match(text)) and text != "0" * 32
+
+
+def is_valid_span_id(value: Any) -> bool:
+    """A usable span id is 16 hex chars and not all zero."""
+
+    text = _as_text(value).strip().lower()
+    return bool(_HEX16.match(text)) and text != "0" * 16
+
 _SPAN_KINDS = {
     0: "UNSPECIFIED",
     1: "INTERNAL",
@@ -149,15 +163,43 @@ def _iter_span_groups(payload: dict[str, Any]) -> Iterable[tuple[dict, dict]]:
 def _normalise_ids(span: dict[str, Any]) -> tuple[str, str, str | None] | None:
     trace_id = _as_text(span.get("traceId")).strip().lower()
     span_id = _as_text(span.get("spanId")).strip().lower()
-    if not _HEX32.match(trace_id) or not _HEX16.match(span_id):
-        return None
-    if trace_id == "0" * 32 or span_id == "0" * 16:
+    if not is_valid_trace_id(trace_id) or not is_valid_span_id(span_id):
         return None
     raw_parent = _as_text(span.get("parentSpanId")).strip().lower()
     parent: str | None = None
     if raw_parent and raw_parent != "0" * 16 and _HEX16.match(raw_parent):
         parent = raw_parent
     return trace_id, span_id, parent
+
+
+def extract_links(raw_span: dict[str, Any]) -> list[dict[str, str]]:
+    """Normalised OTLP link targets of one raw span dict.
+
+    Each entry is ``{"traceId": ..., "spanId": ...}`` with lower-case hex ids.
+    Links with malformed or all-zero ids cannot be indexed and are dropped;
+    duplicates collapse so the reverse index stays idempotent.
+    """
+
+    if not isinstance(raw_span, dict):
+        return []
+    links = raw_span.get("links")
+    if not isinstance(links, list):
+        return []
+    targets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+        trace_id = _as_text(link.get("traceId")).strip().lower()
+        span_id = _as_text(link.get("spanId")).strip().lower()
+        if not is_valid_trace_id(trace_id) or not is_valid_span_id(span_id):
+            continue
+        key = (trace_id, span_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append({"traceId": trace_id, "spanId": span_id})
+    return targets
 
 
 def _parse_span(
@@ -201,6 +243,7 @@ def _parse_span(
         service_name=service_name,
         event_count=len(span.get("events") or []),
         link_count=len(span.get("links") or []),
+        links_json=json.dumps(extract_links(span), ensure_ascii=False, sort_keys=True),
         resource_json=json.dumps(resource_attrs, ensure_ascii=False, sort_keys=True),
         scope_json=scope_json,
         attributes_json=json.dumps(attrs, ensure_ascii=False, sort_keys=True),

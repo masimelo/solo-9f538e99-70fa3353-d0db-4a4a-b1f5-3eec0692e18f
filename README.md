@@ -53,6 +53,32 @@ archiving resumes — or when a failed SQLite write later succeeds — every pen
 trace is written automatically. Write failures use exponential backoff (max
 30s) and never lose the expired content.
 
+### Reverse link lookup (message consumers)
+
+A message consumer often starts a **new** trace and points back at the producer
+with an OTLP `links` entry. The home page has a *Find spans linking to a
+producer* form: paste the producer's `traceId` and `spanId` and the service
+lists every archived span **in other traces** that links to it, with service
+and status per reference; clicking a row opens the trace page scrolled to that
+span. If the producer span itself is not archived the references are still
+listed and the producer is marked as missing. The reference list and the
+producer's archive state are read in a single transaction, so they always come
+from the same committed snapshot.
+
+Lookups run against the `span_links` index, which new archives maintain
+inside the same transaction as their spans — re-archiving an existing trace id
+swaps its spans and its references atomically, and a failed write keeps the
+old version together with its old references.
+
+When the service opens a SQLite volume written before the index existed, a
+background worker backfills it: it reads at most **64 historical spans per
+batch**, commits its progress after every batch, and resumes from the
+committed position after a restart. Archiving and trace pages work normally
+while it runs; the lookup page only shows a "backfill in progress （补建中）"
+notice. Once the scan finishes, reverse lookup opens and already includes
+everything that was archived during the backfill (those writes are indexed
+synchronously).
+
 ## Run with Docker Compose
 
 ```bash
@@ -69,6 +95,8 @@ set in a `.env` file next to `docker-compose.yml`:
 | `SAMPLE_WINDOW_SECONDS` | `2` | collection window per trace |
 | `MAX_ACTIVE_TRACES` | `16` | traces occupying slots |
 | `MAX_SPANS_PER_TRACE` | `64` | distinct spans kept per trace |
+| `LINK_BACKFILL_BATCH_SIZE` | `64` | historical spans indexed per backfill batch (hard max 64) |
+| `LINK_BACKFILL_INTERVAL_SECONDS` | `0.2` | pause between backfill batches |
 | `DB_PATH` | `/data/traces.db` | SQLite file (container) |
 | `LOG_LEVEL` | `INFO` | log level |
 
@@ -109,20 +137,24 @@ Only OTLP/HTTP JSON is decoded; protobuf exports receive HTTP 415.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/traces` | OTLP/HTTP JSON export |
-| `GET` | `/` | overview: status, archived traces, pause/resume |
-| `GET` | `/traces/{traceId}` | every archived span of one trace |
+| `GET` | `/` | overview: status, archived traces, producer lookup form, pause/resume |
+| `GET` | `/traces/{traceId}` | every archived span of one trace (`#span-{spanId}` opens one span) |
+| `GET` | `/links/references?trace_id=…&span_id=…` | archived spans in other traces linking to that producer |
 | `GET` | `/api/status` | sampler state and counters |
 | `GET` | `/api/traces` | archived traces (`limit`, `offset`) |
 | `GET` | `/api/traces/{traceId}` | archived trace as JSON |
+| `GET` | `/api/links/status` | link-index backfill progress |
+| `GET` | `/api/links/references?trace_id=…&span_id=…` | reverse lookup as JSON (`backfilling: true` until the index is built) |
 | `POST` | `/api/archive/pause` · `/api/archive/resume` | pause / resume archiving |
 | `GET` | `/healthz` | liveness |
 
 ## Layout
 
 ```
-app/otlp.py      OTLP/HTTP JSON parsing and response shaping
+app/otlp.py      OTLP/HTTP JSON parsing, link extraction, response shaping
 app/sampler.py   window/slot state machine, dedupe, cap, pause, retry
-app/storage.py   transactional SQLite archive
+app/storage.py   transactional SQLite archive, span-link index, backfill
+app/backfill.py  background worker that backfills the link index on old volumes
 app/main.py      FastAPI app factory, routes, templates
 tests/           sampler unit tests and HTTP-level tests
 ```

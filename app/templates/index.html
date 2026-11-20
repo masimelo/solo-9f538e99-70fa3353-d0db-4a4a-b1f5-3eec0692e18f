@@ -29,6 +29,19 @@
 <p class="small muted">Complete traces waiting to be written are not listed until their commit succeeds. Their slots stay reserved until then{% if status.paused %} — archiving is paused, resume to flush them{% endif %}.</p>
 {% endif %}
 
+<h2>Find spans linking to a producer</h2>
+<form method="get" action="/links/references" class="toolbar">
+  <input type="text" name="trace_id" required pattern="[0-9a-fA-F]{32}" title="32 hex characters"
+         placeholder="producer traceId (32 hex)" size="36" class="mono">
+  <input type="text" name="span_id" required pattern="[0-9a-fA-F]{16}" title="16 hex characters"
+         placeholder="producer spanId (16 hex)" size="18" class="mono">
+  <button class="primary" type="submit">Find references</button>
+  {% if link_index and not link_index.done %}
+    <span class="badge warn">link index backfill in progress (补建中)</span>
+  {% endif %}
+</form>
+<p class="small muted">Lists archived spans in <em>other</em> traces whose OTLP links point at the given producer span — e.g. consumers that started a new trace from a message.</p>
+
 <h2>Archived traces</h2>
 {% if traces %}
 <table>

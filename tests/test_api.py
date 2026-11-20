@@ -90,6 +90,7 @@ def client(tmp_path, clock):
         capacity=16,
         max_spans_per_trace=64,
         start_sampler_thread=False,
+        start_backfill_thread=False,
         clock=clock,
     )
     with TestClient(app) as test_client:

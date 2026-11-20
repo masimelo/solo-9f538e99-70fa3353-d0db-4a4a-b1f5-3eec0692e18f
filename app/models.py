@@ -29,6 +29,10 @@ class SpanRecord:
     attributes_json: str
     raw_json: str
     seq: int = 0
+    # JSON array of normalised OTLP link targets:
+    # [{"traceId": ..., "spanId": ...}, ...].  Kept as a string so the record
+    # stays trivially serialisable, mirroring the other ``*_json`` fields.
+    links_json: str = "[]"
 
 
 @dataclass

@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}Link references · Tail Sampler{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <a href="/">← All traces</a>
+</div>
+
+<h2>Find spans linking to a producer</h2>
+<form method="get" action="/links/references" class="toolbar">
+  <input type="text" name="trace_id" value="{{ query_trace_id }}" required
+         pattern="[0-9a-fA-F]{32}" title="32 hex characters"
+         placeholder="producer traceId (32 hex)" size="36" class="mono">
+  <input type="text" name="span_id" value="{{ query_span_id }}" required
+         pattern="[0-9a-fA-F]{16}" title="16 hex characters"
+         placeholder="producer spanId (16 hex)" size="18" class="mono">
+  <button class="primary" type="submit">Find references</button>
+</form>
+
+{% if error %}
+<div class="toast error-text">{{ error }}</div>
+
+{% elif backfill %}
+<div class="toast">
+  <strong>Link index backfill in progress (补建中).</strong>
+  Reverse lookup opens once the historical scan finishes —
+  archiving and trace details work normally in the meantime.
+  {% if backfill.remaining_spans is not none %}
+    <div class="small muted" style="margin-top:4px">
+      about {{ backfill.remaining_spans }} archived span(s) left to index ·
+      {{ backfill.indexed_links }} link(s) indexed so far
+    </div>
+  {% endif %}
+</div>
+
+{% elif result %}
+<h2>Producer</h2>
+<div class="grid">
+  <div class="card">
+    <div class="label">Producer span</div>
+    <div class="mono small">{{ result.query.trace_id }} / {{ result.query.span_id }}</div>
+    {% if result.producer %}
+      <div style="margin-top:6px">
+        <span class="badge ok">archived</span>
+        <span class="tag">{{ result.producer.service_name or 'unknown service' }}</span>
+        {% if result.producer.is_error %}<span class="badge err">ERROR</span>
+        {% else %}<span class="badge">{{ result.producer.status_code }}</span>{% endif %}
+      </div>
+      <div class="small muted" style="margin-top:4px">
+        {{ result.producer.name or '(unnamed)' }} ·
+        <a href="/traces/{{ result.producer.trace_id }}#span-{{ result.producer.span_id }}">open span</a>
+      </div>
+    {% else %}
+      <div style="margin-top:6px"><span class="badge warn">producer not archived</span></div>
+      <div class="small muted" style="margin-top:4px">
+        The producer span is not in the archive — the references below are still complete.
+      </div>
+    {% endif %}
+  </div>
+  <div class="card">
+    <div class="label">Referencing spans</div>
+    <div class="value">{{ result.references|length }}</div>
+    <div class="small muted">archived spans in other traces with an OTLP link to this producer</div>
+  </div>
+</div>
+
+<h2>References ({{ result.references|length }})</h2>
+{% if result.references %}
+<table>
+  <thead><tr><th>Service</th><th>Status</th><th>Span</th><th>Trace</th><th>Duration</th><th>Archived</th></tr></thead>
+  <tbody>
+  {% for ref in result.references %}
+    <tr>
+      <td><span class="tag">{{ ref.service_name or 'unknown' }}</span></td>
+      <td>{% if ref.is_error %}<span class="badge err">ERROR</span>
+          {% else %}<span class="badge">{{ ref.status_code }}</span>{% endif %}</td>
+      <td>
+        <a href="/traces/{{ ref.trace_id }}#span-{{ ref.span_id }}">{{ ref.name or '(unnamed)' }}</a>
+        <div class="mono small muted">{{ ref.span_id }}</div>
+      </td>
+      <td class="mono small">
+        <a href="/traces/{{ ref.trace_id }}">{{ ref.trace_id[:16] }}…{{ ref.trace_id[-4:] }}</a>
+      </td>
+      <td class="mono">{{ ref.duration_ns|duration }}</td>
+      <td class="mono small">{{ ref.trace_archived_at_ns|utc_time }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<div class="muted">No archived span in any other trace links to this producer.</div>
+{% endif %}
+{% endif %}
+{% endblock %}
